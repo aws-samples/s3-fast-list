@@ -104,9 +104,43 @@ enum Commands {
     },
 }
 
+fn init_logger(log: bool, output_log_file: &Option<String>) {
+    let package_name = env!("CARGO_PKG_NAME").replace("-", "_");
+    let loglevel_s = format!("{}=info", package_name);
+    let loglevel = std::env::var("RUST_LOG").unwrap_or(loglevel_s);
+
+    if log {
+        // Use specified log file path or generate default with timestamp
+        let logfile_s = match output_log_file {
+            Some(path) => path.clone(),
+            None => format!("fastlist_{}.log", Local::now().format("%Y%m%d%H%M%S"))
+        };
+
+        let logfile = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .append(true)
+                                .open(&logfile_s)
+                                .expect("unable to open log file");
+        env_logger::Builder::new()
+            .parse_filters(&loglevel)
+            .target(env_logger::Target::Pipe(Box::new(logfile)))
+            .init();
+    } else {
+        env_logger::Builder::new()
+            .parse_filters(&loglevel)
+            .init();
+    }
+}
+
 fn main() {
 
     let cli = Cli::parse();
+
+    // setup loglevel and log file
+    // if output_log_file is set, it implies log=true
+    init_logger(cli.log || cli.output_log_file.is_some(), &cli.output_log_file);
+
     let opt_mode;
     let opt_region;
     let opt_bucket;
@@ -152,37 +186,6 @@ fn main() {
     // Extract output file options
     let opt_output_ks_file = cli.output_ks_file;
     let opt_output_parquet_file = cli.output_parquet_file;
-    let opt_output_log_file = cli.output_log_file;
-
-    // setup loglevel and log file
-    // if output_log_file is set, it implies log=true
-    let opt_log = cli.log || opt_output_log_file.is_some();
-    let package_name = env!("CARGO_PKG_NAME").replace("-", "_");
-    let loglevel_s = format!("{}=info", package_name);
-    let loglevel = std::env::var("RUST_LOG").unwrap_or(loglevel_s);
-
-    if opt_log {
-        // Use specified log file path or generate default with timestamp
-        let logfile_s = match &opt_output_log_file {
-            Some(path) => path.clone(),
-            None => format!("fastlist_{}.log", Local::now().format("%Y%m%d%H%M%S"))
-        };
-
-        let logfile = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create(true)
-                                .append(true)
-                                .open(&logfile_s)
-                                .expect("unable to open log file");
-        env_logger::Builder::new()
-            .parse_filters(&loglevel)
-            .target(env_logger::Target::Pipe(Box::new(logfile)))
-            .init();
-    } else {
-        env_logger::Builder::new()
-            .parse_filters(&loglevel)
-            .init();
-    }
 
     // gen dt string
     let dt_str = Local::now().to_rfc3339_opts(SecondsFormat::Secs, true);

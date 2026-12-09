@@ -490,6 +490,7 @@ pub struct GlobalState {
     task_next_stream_timeout_count: Arc<AtomicUsize>,
     s3_client_timeout_count: Arc<AtomicUsize>,
     s3_client_generic_error_count: Arc<AtomicUsize>,
+    list_failed: Arc<AtomicBool>,
     task_rendez: TaskRendezvous,
 }
 
@@ -502,6 +503,7 @@ impl GlobalState {
             task_next_stream_timeout_count: Arc::new(AtomicUsize::new(0)),
             s3_client_timeout_count: Arc::new(AtomicUsize::new(0)),
             s3_client_generic_error_count: Arc::new(AtomicUsize::new(0)),
+            list_failed: Arc::new(AtomicBool::new(false)),
             task_rendez: TaskRendezvous::new(tasks_count, warmup_secs),
         }
     }
@@ -541,6 +543,16 @@ impl GlobalState {
 
     pub fn get_tracker(&self) -> Arc<HttpStatusCodeTracker> {
         Arc::clone(&self.tracker)
+    }
+
+    // a list task stopped on an unrecoverable error, its results are incomplete
+    pub fn set_list_failed(&self) {
+        self.list_failed.store(true, Ordering::SeqCst);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_list_failed(&self) -> bool {
+        self.list_failed.load(Ordering::SeqCst)
     }
 
     pub fn start(&self, mask: usize) {
@@ -630,6 +642,56 @@ impl GlobalState {
     }
 }
 
+// build s3 client, must be called within a multi thread tokio runtime
+pub(crate) fn build_s3_client(region: Option<&str>, endpoint: Option<&str>, force_path_style: bool,
+        no_sign_request: bool) -> aws_sdk_s3::Client {
+
+    // create and config s3 client
+    let mut loader = aws_config::from_env()
+        .retry_config(
+            aws_config::retry::RetryConfig::standard()
+                .with_max_attempts(S3_CLIENT_MAX_ATTEMPTS)
+                .with_initial_backoff(std::time::Duration::from_secs(S3_CLIENT_INITIAL_BACKOFF))
+        )
+        .timeout_config(
+            aws_config::timeout::TimeoutConfigBuilder::new()
+                .connect_timeout(std::time::Duration::from_secs(S3_CLIENT_CONNECT_TIMEOUT))
+                .build()
+        );
+
+    // skip credentials loading and request signing for anonymous access
+    if no_sign_request {
+        loader = loader.no_credentials();
+    }
+
+    let config = tokio::task::block_in_place(move || {
+        tokio::runtime::Handle::current()
+            .block_on(async move {
+                loader.load().await
+            })
+        });
+
+    // Build S3 config with optional region and endpoint
+    let mut s3_config_builder = aws_sdk_s3::config::Builder::from(&config);
+
+    if let Some(region_str) = region {
+        s3_config_builder = s3_config_builder.region(
+            aws_sdk_s3::config::Region::new(region_str.to_owned())
+        );
+    }
+
+    if let Some(endpoint_url) = endpoint {
+        s3_config_builder = s3_config_builder.endpoint_url(endpoint_url.to_owned());
+    }
+
+    // Set force-path-style addressing if requested
+    if force_path_style {
+        s3_config_builder = s3_config_builder.force_path_style(true);
+    }
+
+    aws_sdk_s3::Client::from_conf(s3_config_builder.build())
+}
+
 #[derive(Clone)]
 pub(crate) struct S3TaskContext {
     pub s3_bucket_name: String,
@@ -645,50 +707,7 @@ impl S3TaskContext {
             data_map_channel: UnboundedSender<HashMap<ObjectPrefix, Vec<(ObjectName, ObjectProps)>>>,
             dir: u8, g_state: GlobalState) -> Self {
 
-        // create and config s3 client
-        let mut loader = aws_config::from_env()
-            .retry_config(
-                aws_config::retry::RetryConfig::standard()
-                    .with_max_attempts(S3_CLIENT_MAX_ATTEMPTS)
-                    .with_initial_backoff(std::time::Duration::from_secs(S3_CLIENT_INITIAL_BACKOFF))
-            )
-            .timeout_config(
-                aws_config::timeout::TimeoutConfigBuilder::new()
-                    .connect_timeout(std::time::Duration::from_secs(S3_CLIENT_CONNECT_TIMEOUT))
-                    .build()
-            );
-
-        // skip credentials loading and request signing for anonymous access
-        if no_sign_request {
-            loader = loader.no_credentials();
-        }
-
-        let config = tokio::task::block_in_place(move || {
-            tokio::runtime::Handle::current()
-                .block_on(async move {
-                    loader.load().await
-                })
-            });
-
-        // Build S3 config with optional region and endpoint
-        let mut s3_config_builder = aws_sdk_s3::config::Builder::from(&config);
-
-        if let Some(region_str) = region {
-            s3_config_builder = s3_config_builder.region(
-                aws_sdk_s3::config::Region::new(region_str.to_owned())
-            );
-        }
-
-        if let Some(endpoint_url) = endpoint {
-            s3_config_builder = s3_config_builder.endpoint_url(endpoint_url.to_owned());
-        }
-
-        // Set force-path-style addressing if requested
-        if force_path_style {
-            s3_config_builder = s3_config_builder.force_path_style(true);
-        }
-
-        let s3_client = aws_sdk_s3::Client::from_conf(s3_config_builder.build());
+        let s3_client = build_s3_client(region, endpoint, force_path_style, no_sign_request);
 
         Self {
             s3_bucket_name: bucket.to_string(),

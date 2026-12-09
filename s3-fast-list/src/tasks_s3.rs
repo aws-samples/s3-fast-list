@@ -97,6 +97,7 @@ async fn flat_list_run_to_complete(ctx: &S3TaskContext, prefix: &str, start: &st
             start_after = err.next_start();
             continue;
         }
+        ctx.g_state.set_list_failed();
         if ctx.is_running() {
             info!("Flat List S3 Task - {} - unexpected quit - {}", ctx.s3_bucket_name, err);
             ctx.complete();
