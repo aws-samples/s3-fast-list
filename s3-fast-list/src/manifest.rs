@@ -40,6 +40,9 @@ struct Collector {
     // objects not named "{day prefix}YYYY-MM-DD-hh-mm-ss-UniqueString"
     excluded: BTreeMap<String, ObjectProps>,
     objects: usize,
+    // total size and (earliest, latest) LastModified of objects in manifests
+    total_bytes: u64,
+    last_modified_range: Option<(u64, u64)>,
     filtered: usize,
     out_of_day: usize,
 }
@@ -54,6 +57,8 @@ impl Collector {
             partitions: BTreeMap::new(),
             excluded: BTreeMap::new(),
             objects: 0,
+            total_bytes: 0,
+            last_modified_range: None,
             filtered: 0,
             out_of_day: 0,
         }
@@ -95,8 +100,14 @@ impl Collector {
 
         let partition = self.partitions.entry(logs::truncate_ts(ts, self.group_by)).or_default();
         // retried list pages may deliver the same key again
+        let (size, lm) = (props.size(), props.last_modified());
         if partition.insert(key, props).is_none() {
             self.objects += 1;
+            self.total_bytes += size;
+            self.last_modified_range = Some(match self.last_modified_range {
+                Some((first, last)) => (first.min(lm), last.max(lm)),
+                None => (lm, lm),
+            });
         }
     }
 }
@@ -108,16 +119,20 @@ impl std::fmt::Display for Collector {
     }
 }
 
+// unix secs to RFC 3339 UTC, e.g. 2026-07-01T10:12:56Z
+fn format_time(ts: u64) -> String {
+    DateTime::from_timestamp(ts as i64, 0)
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
 fn format_line(out: &mut String, bucket: &str, key: &str, props: &ObjectProps, format: ManifestFormat) {
     out.push_str("s3://");
     out.push_str(bucket);
     out.push('/');
     out.push_str(key);
     if format == ManifestFormat::Full {
-        let lm = DateTime::from_timestamp(props.last_modified() as i64, 0)
-            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
-            .unwrap_or_default();
-        out.push_str(&format!(",{},{},{}", props.size(), lm, props.etag_string()));
+        out.push_str(&format!(",{},{},{}", props.size(), format_time(props.last_modified()), props.etag_string()));
     }
     out.push('\n');
 }
@@ -245,6 +260,10 @@ pub async fn manifest_task(mut ctx: DataMapContext, opts: ManifestOptions) -> ()
         opts.failed.store(true, Ordering::SeqCst);
     } else {
         info!("Manifest Task - final stats {}", collector);
+        let (lm_first, lm_last) = collector.last_modified_range
+            .map_or(("-".to_string(), "-".to_string()), |(a, b)| (format_time(a), format_time(b)));
+        info!("Manifest Task - manifest objects total size {} bytes, last modified earliest {}, latest {}",
+            collector.total_bytes, lm_first, lm_last);
         if !collector.excluded.is_empty() {
             warn!("Manifest Task - {} objects excluded from manifests, key is not s3://{}/{}YYYY-MM-DD-hh-mm-ss-UniqueString:",
                 collector.excluded.len(), opts.source.bucket, opts.source.prefix);
@@ -295,17 +314,22 @@ mod tests {
         let mut c = Collector::new(KeyFormat::DeliveryTime, Granularity::Hour, &src());
         let prefix = DAY_PREFIX.to_string();
         // LastModified is ignored when key has a timestamp
-        c.insert(&prefix, &"2026-07-01-10-12-56-AAAAAAAAAAAAAAAA".to_string(), props(1, 0));
-        c.insert(&prefix, &"2026-07-01-10-59-59-BBBBBBBBBBBBBBBB".to_string(), props(1, 0));
-        c.insert(&prefix, &"2026-07-01-11-00-00-CCCCCCCCCCCCCCCC".to_string(), props(1, 0));
+        assert_eq!(c.last_modified_range, None);
+        c.insert(&prefix, &"2026-07-01-10-12-56-AAAAAAAAAAAAAAAA".to_string(), props(10, 300));
+        c.insert(&prefix, &"2026-07-01-10-59-59-BBBBBBBBBBBBBBBB".to_string(), props(20, 100));
+        c.insert(&prefix, &"2026-07-01-11-00-00-CCCCCCCCCCCCCCCC".to_string(), props(30, 200));
         // duplicate from a retried page
-        c.insert(&prefix, &"2026-07-01-11-00-00-CCCCCCCCCCCCCCCC".to_string(), props(1, 0));
+        c.insert(&prefix, &"2026-07-01-11-00-00-CCCCCCCCCCCCCCCC".to_string(), props(30, 200));
+        // excluded and filtered objects are not counted
+        c.insert(&prefix, &"readme.txt".to_string(), props(1000, 1));
         assert_eq!(c.objects, 3);
+        assert_eq!(c.total_bytes, 60);
+        assert_eq!(c.last_modified_range, Some((100, 300)));
         assert_eq!(c.partitions.len(), 2);
         let first = c.partitions.values().next().unwrap();
         assert_eq!(first.keys().cloned().collect::<Vec<_>>(),
             vec![format!("{}/2026-07-01-10-12-56-AAAAAAAAAAAAAAAA", DAY_PREFIX), format!("{}/2026-07-01-10-59-59-BBBBBBBBBBBBBBBB", DAY_PREFIX)]);
-        assert!(c.excluded.is_empty());
+        assert_eq!(c.excluded.len(), 1);
     }
 
     #[test]
