@@ -135,6 +135,7 @@ s3-fast-list logs --key-format delivery-time --group-by hour \
 | `--target` | destination of manifests |
 | `--target-region` | aws region of target bucket, default to `--region` |
 | `--partition-template` | partition path under target, see below |
+| `--multipart-threshold` | manifests larger than this many MiB (default 16, at least 5) are uploaded with multipart upload in parts of this size. A failed multipart upload is aborted, which needs `s3:AbortMultipartUpload` on the target |
 | `--manifest-name` | manifest object name, default `manifest.csv` for `full`, `manifest.txt` for `uri-only` |
 
 `last_modified` is in RFC 3339 UTC, e.g. `2026-07-01T10:12:56Z`. Lines in each manifest are sorted by key. Existing manifests are overwritten. Nothing is uploaded if listing does not complete (unrecoverable error or ctrl-c), and the exit code is non-zero.

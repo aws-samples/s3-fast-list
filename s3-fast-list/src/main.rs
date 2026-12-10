@@ -145,6 +145,10 @@ enum Commands {
         #[arg(long, verbatim_doc_comment)]
         partition_template: Option<String>,
 
+        /// manifests larger than this many MiB are uploaded with multipart upload, in parts of this size
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u64).range(5..=5120))]
+        multipart_threshold: u64,
+
         /// manifest object name in each partition [default: manifest.csv for full, manifest.txt for uri-only]
         #[arg(long)]
         manifest_name: Option<String>,
@@ -188,7 +192,7 @@ fn exit_with_error(msg: &str) -> ! {
 
 fn logs_main(cli: Cli) {
     let Commands::Logs { source, region, key_format, group_by, split, manifest_format,
-            target, target_region, partition_template, manifest_name } = cli.cmd else {
+            target, target_region, partition_template, manifest_name, multipart_threshold } = cli.cmd else {
         unreachable!();
     };
 
@@ -268,6 +272,7 @@ fn logs_main(cli: Cli) {
             target_prefix: target_prefix,
             manifest_name: manifest_name,
             upload_concurrency: concurrency,
+            multipart_threshold: multipart_threshold as usize * MB,
             failed: f,
         };
         let data_map_ctx = core::DataMapContext::new(data_map_channel_rx, g_state.clone(), cli.filter, RunMode::List);

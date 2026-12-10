@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, SecondsFormat};
 use log::{info, warn, error};
+use tokio::sync::Semaphore;
+use aws_sdk_s3::types::{ChecksumAlgorithm, CompletedMultipartUpload, CompletedPart};
 use crate::core;
 use crate::core::{DataMapContext, ObjectKey, ObjectProps, MatchResult};
 use crate::logs::{self, KeyFormat, Granularity, ManifestFormat, PartitionTemplate, SourceDay};
@@ -21,7 +23,11 @@ pub struct ManifestOptions {
     /// empty or ends with "/"
     pub target_prefix: String,
     pub manifest_name: String,
+    /// max S3 requests in flight, PutObject and UploadPart together
     pub upload_concurrency: usize,
+    /// manifests larger than this are uploaded with multipart upload,
+    /// in parts of this size
+    pub multipart_threshold: usize,
     /// set to true if the run did not complete and upload every manifest
     pub failed: Arc<AtomicBool>,
 }
@@ -137,14 +143,123 @@ fn format_line(out: &mut String, bucket: &str, key: &str, props: &ObjectProps, f
     out.push('\n');
 }
 
+// S3 allows at most 10000 parts in a multipart upload
+const MAX_PARTS: usize = 10000;
+
+/// upload one manifest, with a single PutObject up to threshold bytes,
+/// with multipart upload above it; returns the number of parts, 0 for PutObject
+async fn put_manifest(client: &aws_sdk_s3::Client, bucket: &str, key: &str, body: Vec<u8>,
+        threshold: usize, sem: Arc<Semaphore>) -> Result<usize, String> {
+
+    if body.len() <= threshold {
+        let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
+        client.put_object()
+            .bucket(bucket)
+            .key(key)
+            .content_type("text/plain")
+            .body(body.into())
+            .send()
+            .await
+            .map_err(|e| format!("PutObject {:?}", e))?;
+        return Ok(0);
+    }
+
+    let part_size = threshold.max(body.len().div_ceil(MAX_PARTS));
+    let create = client.create_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .content_type("text/plain")
+        .checksum_algorithm(ChecksumAlgorithm::Crc32)
+        .send()
+        .await
+        .map_err(|e| format!("CreateMultipartUpload {:?}", e))?;
+    let upload_id = create.upload_id()
+        .ok_or_else(|| "CreateMultipartUpload returned no upload id".to_string())?
+        .to_string();
+
+    let res = upload_parts(client, bucket, key, &upload_id, Arc::new(body), part_size, sem).await;
+    let res = match res {
+        Ok(parts) => {
+            let n = parts.len();
+            client.complete_multipart_upload()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(&upload_id)
+                .multipart_upload(CompletedMultipartUpload::builder().set_parts(Some(parts)).build())
+                .send()
+                .await
+                .map(|_| n)
+                .map_err(|e| format!("CompleteMultipartUpload {:?}", e))
+        },
+        Err(e) => Err(e),
+    };
+
+    if res.is_err() {
+        // do not leave uploaded parts behind
+        if let Err(e) = client.abort_multipart_upload().bucket(bucket).key(key).upload_id(&upload_id).send().await {
+            error!("Manifest Task - failed to abort multipart upload {} of s3://{}/{}, err: {:?}", upload_id, bucket, key, e);
+        }
+    }
+    res
+}
+
+async fn upload_parts(client: &aws_sdk_s3::Client, bucket: &str, key: &str, upload_id: &str,
+        body: Arc<Vec<u8>>, part_size: usize, sem: Arc<Semaphore>) -> Result<Vec<CompletedPart>, String> {
+
+    let mut set = tokio::task::JoinSet::new();
+    for (i, start) in (0..body.len()).step_by(part_size).enumerate() {
+        let part_number = i as i32 + 1;
+        let end = (start + part_size).min(body.len());
+        let (client, bucket, key, upload_id) = (client.clone(), bucket.to_string(), key.to_string(), upload_id.to_string());
+        let (body, sem) = (Arc::clone(&body), Arc::clone(&sem));
+        set.spawn(async move {
+            let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
+            let out = client.upload_part()
+                .bucket(bucket)
+                .key(key)
+                .upload_id(upload_id)
+                .part_number(part_number)
+                .checksum_algorithm(ChecksumAlgorithm::Crc32)
+                .body(body[start..end].to_vec().into())
+                .send()
+                .await
+                .map_err(|e| format!("UploadPart {} {:?}", part_number, e))?;
+            Ok::<CompletedPart, String>(CompletedPart::builder()
+                .part_number(part_number)
+                .set_e_tag(out.e_tag().map(|s| s.to_string()))
+                .set_checksum_crc32(out.checksum_crc32().map(|s| s.to_string()))
+                .build())
+        });
+    }
+
+    let mut parts = Vec::new();
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(part)) => parts.push(part),
+            Ok(Err(e)) => {
+                set.abort_all();
+                return Err(e);
+            },
+            Err(e) => {
+                set.abort_all();
+                return Err(format!("upload part task join error {:?}", e));
+            },
+        }
+    }
+    parts.sort_by_key(|p| p.part_number());
+    Ok(parts)
+}
+
 async fn upload(opts: &ManifestOptions, partitions: Partitions) -> bool {
     let opts_source_bucket = Arc::new(opts.source.bucket.clone());
+    let sem = Arc::new(Semaphore::new(opts.upload_concurrency));
     let mut set = tokio::task::JoinSet::new();
     let mut ok = true;
     let total = partitions.len();
     let mut uploaded = 0;
 
     for (ts, objects) in partitions.into_iter() {
+        // also bounds the manifest bodies held in memory
         while set.len() >= opts.upload_concurrency {
             ok &= join_one(&mut set, &mut uploaded, total).await;
         }
@@ -153,26 +268,26 @@ async fn upload(opts: &ManifestOptions, partitions: Partitions) -> bool {
         let client = opts.target_client.clone();
         let bucket = opts.target_bucket.clone();
         let format = opts.manifest_format;
+        let threshold = opts.multipart_threshold;
         let src_bucket = Arc::clone(&opts_source_bucket);
+        let sem = Arc::clone(&sem);
         set.spawn(async move {
             let mut body = String::new();
             for (k, props) in objects.iter() {
                 format_line(&mut body, &src_bucket, k, props, format);
             }
-            let res = client.put_object()
-                .bucket(&bucket)
-                .key(&key)
-                .content_type("text/plain")
-                .body(body.into_bytes().into())
-                .send()
-                .await;
-            match res {
-                Ok(_) => {
-                    info!("Manifest Task - uploaded s3://{}/{} with {} objects", bucket, key, objects.len());
+            let size = body.len();
+            match put_manifest(&client, &bucket, &key, body.into_bytes(), threshold, sem).await {
+                Ok(0) => {
+                    info!("Manifest Task - uploaded s3://{}/{} with {} objects, {} bytes", bucket, key, objects.len(), size);
+                    true
+                },
+                Ok(parts) => {
+                    info!("Manifest Task - uploaded s3://{}/{} with {} objects, {} bytes in {} parts", bucket, key, objects.len(), size, parts);
                     true
                 },
                 Err(e) => {
-                    error!("Manifest Task - failed to upload s3://{}/{}, err: {:?}", bucket, key, e);
+                    error!("Manifest Task - failed to upload s3://{}/{}, err: {}", bucket, key, e);
                     false
                 },
             }
