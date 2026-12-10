@@ -32,30 +32,48 @@ type Partitions = BTreeMap<i64, BTreeMap<String, ObjectProps>>;
 struct Collector {
     key_format: KeyFormat,
     group_by: Granularity,
+    // source day prefix without the trailing "/", as decoded from object keys
+    day_prefix: String,
     // (first, last) unix secs of the source day
     day_range: (i64, i64),
     partitions: Partitions,
+    // objects not named "{day prefix}YYYY-MM-DD-hh-mm-ss-UniqueString"
+    excluded: BTreeMap<String, ObjectProps>,
     objects: usize,
     filtered: usize,
-    no_key_timestamp: usize,
     out_of_day: usize,
 }
 
 impl Collector {
-    fn new(key_format: KeyFormat, group_by: Granularity, day_range: (i64, i64)) -> Self {
+    fn new(key_format: KeyFormat, group_by: Granularity, src: &SourceDay) -> Self {
         Self {
             key_format: key_format,
             group_by: group_by,
-            day_range: day_range,
+            day_prefix: src.prefix.trim_end_matches('/').to_string(),
+            day_range: src.day_range(),
             partitions: BTreeMap::new(),
+            excluded: BTreeMap::new(),
             objects: 0,
             filtered: 0,
-            no_key_timestamp: 0,
             out_of_day: 0,
         }
     }
 
     fn insert(&mut self, prefix: &String, name: &String, props: ObjectProps) {
+        let key = ObjectKey::encode(prefix, name).as_str().to_string();
+
+        // only log objects directly under the day prefix go into manifests,
+        // this also drops the folder marker whose key is the day prefix itself
+        let key_ts = if *prefix == self.day_prefix { logs::parse_key_timestamp(name) } else { None };
+        let key_ts = match key_ts {
+            Some(ts) => ts,
+            None => {
+                // retried list pages may deliver the same key again
+                self.excluded.insert(key, props);
+                return;
+            },
+        };
+
         // apply --filter if any
         if props.final_status_check() == MatchResult::Ignore {
             self.filtered += 1;
@@ -64,13 +82,7 @@ impl Collector {
 
         let ts = match self.key_format {
             KeyFormat::EventTime => props.last_modified() as i64,
-            KeyFormat::DeliveryTime => {
-                logs::parse_key_timestamp(name).unwrap_or_else(|| {
-                    // not a log object key, fall back to LastModified
-                    self.no_key_timestamp += 1;
-                    props.last_modified() as i64
-                })
-            },
+            KeyFormat::DeliveryTime => key_ts,
         };
 
         // logs of the day delivered after the day ends go to its last partition,
@@ -81,7 +93,6 @@ impl Collector {
         }
         let ts = ts.clamp(first, last);
 
-        let key = ObjectKey::encode(prefix, name).as_str().to_string();
         let partition = self.partitions.entry(logs::truncate_ts(ts, self.group_by)).or_default();
         // retried list pages may deliver the same key again
         if partition.insert(key, props).is_none() {
@@ -92,8 +103,8 @@ impl Collector {
 
 impl std::fmt::Display for Collector {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "partition count {}, object count {}, filtered out {}, out of day {}",
-            self.partitions.len(), self.objects, self.filtered, self.out_of_day)
+        write!(f, "partition count {}, object count {}, filtered out {}, out of day {}, excluded {}",
+            self.partitions.len(), self.objects, self.filtered, self.out_of_day, self.excluded.len())
     }
 }
 
@@ -184,7 +195,7 @@ pub async fn manifest_task(mut ctx: DataMapContext, opts: ManifestOptions) -> ()
 
     info!("Manifest Task - started");
 
-    let mut collector = Collector::new(opts.key_format, opts.group_by, opts.source.day_range());
+    let mut collector = Collector::new(opts.key_format, opts.group_by, &opts.source);
     let mut has_more_in_queue;
     let mut last_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
 
@@ -234,8 +245,14 @@ pub async fn manifest_task(mut ctx: DataMapContext, opts: ManifestOptions) -> ()
         opts.failed.store(true, Ordering::SeqCst);
     } else {
         info!("Manifest Task - final stats {}", collector);
-        if collector.no_key_timestamp > 0 {
-            warn!("Manifest Task - {} objects have no timestamp in key, grouped by LastModified", collector.no_key_timestamp);
+        if !collector.excluded.is_empty() {
+            warn!("Manifest Task - {} objects excluded from manifests, key is not s3://{}/{}YYYY-MM-DD-hh-mm-ss-UniqueString:",
+                collector.excluded.len(), opts.source.bucket, opts.source.prefix);
+            for (key, props) in collector.excluded.iter() {
+                let mut line = String::new();
+                format_line(&mut line, &opts.source.bucket, key, props, ManifestFormat::Full);
+                warn!("Manifest Task -   excluded {}", line.trim_end());
+            }
         }
         info!("Manifest Task - uploading {} manifests to s3://{}/{}",
             collector.partitions.len(), opts.target_bucket, opts.target_prefix);
@@ -255,8 +272,10 @@ pub async fn manifest_task(mut ctx: DataMapContext, opts: ManifestOptions) -> ()
 mod tests {
     use super::*;
 
-    fn day_range() -> (i64, i64) {
-        logs::SourceDay::parse("s3://amzn-s3-demo-bucket/p/111122223333/us-east-1/src/2026/07/01/").unwrap().day_range()
+    const DAY_PREFIX: &str = "p/111122223333/us-east-1/src/2026/07/01";
+
+    fn src() -> SourceDay {
+        SourceDay::parse(&format!("s3://amzn-s3-demo-bucket/{}/", DAY_PREFIX)).unwrap()
     }
 
     fn props(size: i64, lm: i64) -> ObjectProps {
@@ -273,28 +292,55 @@ mod tests {
 
     #[test]
     fn test_collector_delivery_time() {
-        let mut c = Collector::new(KeyFormat::DeliveryTime, Granularity::Hour, day_range());
-        let prefix = "p/2026/07/01".to_string();
+        let mut c = Collector::new(KeyFormat::DeliveryTime, Granularity::Hour, &src());
+        let prefix = DAY_PREFIX.to_string();
         // LastModified is ignored when key has a timestamp
-        c.insert(&prefix, &"2026-07-01-10-12-56-AAAA".to_string(), props(1, 0));
-        c.insert(&prefix, &"2026-07-01-10-59-59-BBBB".to_string(), props(1, 0));
-        c.insert(&prefix, &"2026-07-01-11-00-00-CCCC".to_string(), props(1, 0));
+        c.insert(&prefix, &"2026-07-01-10-12-56-AAAAAAAAAAAAAAAA".to_string(), props(1, 0));
+        c.insert(&prefix, &"2026-07-01-10-59-59-BBBBBBBBBBBBBBBB".to_string(), props(1, 0));
+        c.insert(&prefix, &"2026-07-01-11-00-00-CCCCCCCCCCCCCCCC".to_string(), props(1, 0));
         // duplicate from a retried page
-        c.insert(&prefix, &"2026-07-01-11-00-00-CCCC".to_string(), props(1, 0));
+        c.insert(&prefix, &"2026-07-01-11-00-00-CCCCCCCCCCCCCCCC".to_string(), props(1, 0));
         assert_eq!(c.objects, 3);
         assert_eq!(c.partitions.len(), 2);
         let first = c.partitions.values().next().unwrap();
-        assert_eq!(first.keys().collect::<Vec<_>>(),
-            vec!["p/2026/07/01/2026-07-01-10-12-56-AAAA", "p/2026/07/01/2026-07-01-10-59-59-BBBB"]);
+        assert_eq!(first.keys().cloned().collect::<Vec<_>>(),
+            vec![format!("{}/2026-07-01-10-12-56-AAAAAAAAAAAAAAAA", DAY_PREFIX), format!("{}/2026-07-01-10-59-59-BBBBBBBBBBBBBBBB", DAY_PREFIX)]);
+        assert!(c.excluded.is_empty());
+    }
+
+    #[test]
+    fn test_collector_excluded() {
+        for f in [KeyFormat::DeliveryTime, KeyFormat::EventTime] {
+            let mut c = Collector::new(f, Granularity::Hour, &src());
+            let prefix = DAY_PREFIX.to_string();
+            c.insert(&prefix, &"2026-07-01-10-12-56-AAAAAAAAAAAAAAAA".to_string(), props(1, 0));
+            // folder marker, key is the day prefix itself
+            c.insert(&prefix, &"".to_string(), props(0, 0));
+            c.insert(&prefix, &"".to_string(), props(0, 0));
+            // not a log object name
+            c.insert(&prefix, &"readme.txt".to_string(), props(1, 0));
+            c.insert(&prefix, &"2026-07-01-10-12-56".to_string(), props(1, 0));
+            c.insert(&prefix, &"2026-07-01-10-12-56-abcdefabcdefabcd".to_string(), props(1, 0));
+            // log object name but not directly under the day prefix
+            c.insert(&format!("{}/sub", DAY_PREFIX), &"2026-07-01-10-12-56-BBBBBBBBBBBBBBBB".to_string(), props(1, 0));
+            assert_eq!(c.objects, 1);
+            assert_eq!(c.excluded.keys().cloned().collect::<Vec<_>>(), vec![
+                format!("{}/", DAY_PREFIX),
+                format!("{}/2026-07-01-10-12-56", DAY_PREFIX),
+                format!("{}/2026-07-01-10-12-56-abcdefabcdefabcd", DAY_PREFIX),
+                format!("{}/readme.txt", DAY_PREFIX),
+                format!("{}/sub/2026-07-01-10-12-56-BBBBBBBBBBBBBBBB", DAY_PREFIX),
+            ]);
+        }
     }
 
     #[test]
     fn test_collector_event_time() {
-        let prefix = "p/2026/07/01".to_string();
-        let name = |u: &str| format!("2026-07-01-00-00-00-{}", u);
-        let at = |k: &str| logs::parse_key_timestamp(&format!("{}-X", k)).unwrap();
+        let prefix = DAY_PREFIX.to_string();
+        let name = |u: &str| format!("2026-07-01-00-00-00-{:0>16}", u);
+        let at = |k: &str| logs::parse_key_timestamp(&format!("{}-0123456789ABCDEF", k)).unwrap();
 
-        let mut c = Collector::new(KeyFormat::EventTime, Granularity::Minute, day_range());
+        let mut c = Collector::new(KeyFormat::EventTime, Granularity::Minute, &src());
         c.insert(&prefix, &name("A"), props(1, at("2026-07-01-00-30-05")));
         c.insert(&prefix, &name("B"), props(1, at("2026-07-01-00-31-05")));
         // delivered after the day ends, goes to the last minute
@@ -308,7 +354,7 @@ mod tests {
         ]);
 
         for (g, last) in [(Granularity::Hour, "2026-07-01-23-00-00"), (Granularity::Day, "2026-07-01-00-00-00")] {
-            let mut c = Collector::new(KeyFormat::EventTime, g, day_range());
+            let mut c = Collector::new(KeyFormat::EventTime, g, &src());
             c.insert(&prefix, &name("C"), props(1, at("2026-07-03-12-00-00")));
             assert_eq!(c.partitions.keys().cloned().collect::<Vec<_>>(), vec![at(last)]);
         }
@@ -316,7 +362,7 @@ mod tests {
 
     #[test]
     fn test_format_line() {
-        let p = props(123, logs::parse_key_timestamp("2026-07-01-10-12-56-X").unwrap());
+        let p = props(123, logs::parse_key_timestamp("2026-07-01-10-12-56-0123456789ABCDEF").unwrap());
         let mut s = String::new();
         format_line(&mut s, "amzn-s3-demo-bucket", "a/k", &p, ManifestFormat::Full);
         assert_eq!(s, "s3://amzn-s3-demo-bucket/a/k,123,2026-07-01T10:12:56Z,d41d8cd98f00b204e9800998ecf8427e\n");

@@ -139,6 +139,8 @@ s3-fast-list logs --key-format delivery-time --group-by hour \
 
 `last_modified` is in RFC 3339 UTC, e.g. `2026-07-01T10:12:56Z`. Lines in each manifest are sorted by key. Existing manifests are overwritten. Nothing is uploaded if listing does not complete (unrecoverable error or ctrl-c), and the exit code is non-zero.
 
+Only objects named `{source day prefix}YYYY-MM-DD-hh-mm-ss-UniqueString` go into manifests. Other objects under the source day prefix, such as a folder marker whose key is the prefix itself, files with other names or objects in sub folders, are excluded. Their count shows as `excluded` in the final stats, and each of them is logged as a warning in manifest `full` line format. Excluded objects do not change the exit code.
+
 Placeholders in `--partition-template`:
 - `{YYYY}` `{MM}` `{DD}` `{hh}` `{mm}`: partition time. All placeholders down to `--group-by` are required, finer ones are rejected.
 - `{source_account_id}` `{source_region}` `{source_bucket}`: taken from `--source`.

@@ -38,8 +38,9 @@ pub enum ManifestFormat {
     UriOnly,
 }
 
-// the UniqueString part of log object keys is upper case hex
+// the UniqueString part of log object keys is 16 upper case hex chars
 const UNIQUE_STRING_ALPHABET: &[u8] = b"0123456789ABCDEF";
+const UNIQUE_STRING_LEN: usize = 16;
 
 /// split "s3://bucket/key" into (bucket, key)
 pub fn parse_s3_uri(uri: &str) -> Result<(String, String), String> {
@@ -145,10 +146,25 @@ pub fn build_hints(src: &SourceDay, key_format: KeyFormat, split: Granularity) -
     hints
 }
 
-/// timestamp in "YYYY-MM-DD-hh-mm-ss-UniqueString" object name, as unix secs
+/// timestamp of a "YYYY-MM-DD-hh-mm-ss-UniqueString" log object name, as unix secs,
+/// None if the name is not in that format or UniqueString is not 16 chars of 0-9A-F
 pub fn parse_key_timestamp(name: &str) -> Option<i64> {
-    let ts = name.get(..19)?;
-    NaiveDateTime::parse_from_str(ts, "%Y-%m-%d-%H-%M-%S")
+    let b = name.as_bytes();
+    // date time part plus "-" plus a UniqueString of 16 upper case hex chars
+    if b.len() != 20 + UNIQUE_STRING_LEN {
+        return None;
+    }
+    for (i, c) in b.iter().enumerate() {
+        let ok = match i {
+            4 | 7 | 10 | 13 | 16 | 19 => *c == b'-',
+            0..=18 => c.is_ascii_digit(),
+            _ => UNIQUE_STRING_ALPHABET.contains(c),
+        };
+        if !ok {
+            return None;
+        }
+    }
+    NaiveDateTime::parse_from_str(&name[..19], "%Y-%m-%d-%H-%M-%S")
         .ok()
         .map(|dt| dt.and_utc().timestamp())
 }
@@ -288,8 +304,8 @@ mod tests {
         assert_eq!(s.source_bucket, "src-bucket");
         assert_eq!(s.date, NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
         let (first, last) = s.day_range();
-        assert_eq!(first, parse_key_timestamp("2026-07-01-00-00-00-X").unwrap());
-        assert_eq!(last, parse_key_timestamp("2026-07-01-23-59-59-X").unwrap());
+        assert_eq!(first, parse_key_timestamp("2026-07-01-00-00-00-0123456789ABCDEF").unwrap());
+        assert_eq!(last, parse_key_timestamp("2026-07-01-23-59-59-0123456789ABCDEF").unwrap());
 
         // no DestinationPrefix and no trailing slash
         let s = SourceDay::parse("s3://amzn-s3-demo-bucket/111122223333/us-east-1/src-bucket/2026/07/01").unwrap();
@@ -340,12 +356,30 @@ mod tests {
         assert_eq!(truncate_ts(ts, Granularity::Day), ts - 10 * 3600 - 12 * 60 - 56);
         assert!(parse_key_timestamp("2026-07-01").is_none());
         assert!(parse_key_timestamp("not-a-log-object-key").is_none());
+        // no UniqueString
+        assert!(parse_key_timestamp("2026-07-01-10-12-56").is_none());
+        assert!(parse_key_timestamp("2026-07-01-10-12-56-").is_none());
+        // wrong separator or field width
+        assert!(parse_key_timestamp("2026-07-01-10-12-56_0123456789ABCDEF").is_none());
+        assert!(parse_key_timestamp("2026-7-01-10-12-56-0123456789ABCDEF0").is_none());
+        assert!(parse_key_timestamp("+026-07-01-10-12-56-0123456789ABCDEF").is_none());
+        // out of range date time
+        assert!(parse_key_timestamp("2026-13-01-10-12-56-0123456789ABCDEF").is_none());
+        assert!(parse_key_timestamp("2026-07-01-24-00-00-0123456789ABCDEF").is_none());
+        // UniqueString must be 16 chars of 0-9A-F
+        assert!(parse_key_timestamp("2026-07-01-10-12-56-ABCD").is_none());
+        assert!(parse_key_timestamp("2026-07-01-10-12-56-0123456789ABCDE").is_none());
+        assert!(parse_key_timestamp("2026-07-01-10-12-56-0123456789ABCDEF0").is_none());
+        assert!(parse_key_timestamp("2026-07-01-10-12-56-0123456789abcdeF").is_none());
+        assert!(parse_key_timestamp("2026-07-01-10-12-56-0123456789ABCDEG").is_none());
+        // empty name of a folder marker
+        assert!(parse_key_timestamp("").is_none());
     }
 
     #[test]
     fn test_partition_template() {
         let s = src();
-        let ts = parse_key_timestamp("2026-07-02-03-04-00-X").unwrap();
+        let ts = parse_key_timestamp("2026-07-02-03-04-00-0123456789ABCDEF").unwrap();
 
         let t = PartitionTemplate::new(&PartitionTemplate::default_for(Granularity::Minute), Granularity::Minute).unwrap();
         assert_eq!(t.render(ts, &s), "dt=2026-07-02/hour=03/minute=04");
