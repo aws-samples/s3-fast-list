@@ -24,6 +24,7 @@ Usage: s3-fast-list [OPTIONS] <COMMAND>
 Commands:
   list  fast list and export results
   diff  bi-dir fast list and diff results
+  logs  fast list one day of date-based partitioned server access logs and upload manifests
   help  Print this message or the help of the given subcommand(s)
 
 Options:
@@ -112,6 +113,41 @@ To fast list a single bucket and export all retrieved object metadata to output 
 s3-fast-list diff - bi-dir fast list and diff results
 ```
 To fast list a pair of buckets in parallel, compare object metadata of same object key based on "Size" and "Etag", export all retrieved object metadata with difference flag.
+
+```
+s3-fast-list logs - fast list one day of server access logs and upload manifests
+```
+To fast list one day of [server access logs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/enable-server-access-logging.html) delivered with date-based partitioning (`[DestinationPrefix][SourceAccountId]/[SourceRegion]/[SourceBucket]/[YYYY]/[MM]/[DD]/[YYYY]-[MM]-[DD]-[hh]-[mm]-[ss]-[UniqueString]`), group log objects by time and upload one manifest text file per non-empty partition. No ks hints file is needed, the day is split for parallel list automatically.
+
+```
+s3-fast-list logs --key-format delivery-time --group-by hour \
+  --source s3://{log_bucket}/{prefix}/{account}/{region}/{source_bucket}/2026/07/01/ \
+  --target s3://{manifest_bucket}/{prefix}/
+```
+
+| Option | Description |
+| ------ | ----------- |
+| `--source` | day prefix of log objects, must end with `YYYY/MM/DD/` |
+| `--key-format` | `delivery-time`: grouped by the timestamp in object key; `event-time`: key time is always `00-00-00`, grouped by `LastModified`, see below |
+| `--group-by` | `day`, `hour` (default) or `minute` |
+| `--split` | `delivery-time` only, split the day by `hour` or `minute` (default) for parallel list. `event-time` is always split by the first 2 chars of UniqueString |
+| `--manifest-format` | `full` (default): `s3://bucket/key,size,last_modified,etag` per line; `uri-only`: `s3://bucket/key` per line |
+| `--target` | destination of manifests |
+| `--target-region` | aws region of target bucket, default to `--region` |
+| `--partition-template` | partition path under target, see below |
+| `--manifest-name` | manifest object name, default `manifest.csv` for `full`, `manifest.txt` for `uri-only` |
+
+`last_modified` is in RFC 3339 UTC, e.g. `2026-07-01T10:12:56Z`. Lines in each manifest are sorted by key. Existing manifests are overwritten. Nothing is uploaded if listing does not complete (unrecoverable error or ctrl-c), and the exit code is non-zero.
+
+Placeholders in `--partition-template`:
+- `{YYYY}` `{MM}` `{DD}` `{hh}` `{mm}`: partition time. All placeholders down to `--group-by` are required, finer ones are rejected.
+- `{source_account_id}` `{source_region}` `{source_bucket}`: taken from `--source`.
+
+Default template is `dt={YYYY}-{MM}-{DD}/hour={hh}/minute={mm}` with the trailing parts cut to `--group-by`.
+
+Partitions always stay under the `--source` day. Logs of an event-time day keep arriving after that day ends, so their `LastModified` may fall on a later day. Such objects go to the last partition of the day, i.e. `23` for `hour` and `23:59` for `minute`. A `LastModified` before the day goes to the first partition.
+
+`--filter` applies as in `list` mode. `--prefix`, `--ks-file`, `--output-ks-file` and `--output-parquet-file` are ignored.
 
 ### Filter
 

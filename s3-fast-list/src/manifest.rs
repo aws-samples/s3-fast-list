@@ -1,0 +1,327 @@
+// Collect listed log objects into time partitions and upload one manifest
+// text file per non-empty partition.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use chrono::{DateTime, SecondsFormat};
+use log::{info, warn, error};
+use crate::core;
+use crate::core::{DataMapContext, ObjectKey, ObjectProps, MatchResult};
+use crate::logs::{self, KeyFormat, Granularity, ManifestFormat, PartitionTemplate, SourceDay};
+
+pub struct ManifestOptions {
+    pub source: SourceDay,
+    pub key_format: KeyFormat,
+    pub group_by: Granularity,
+    pub manifest_format: ManifestFormat,
+    pub template: PartitionTemplate,
+    pub target_client: aws_sdk_s3::Client,
+    pub target_bucket: String,
+    /// empty or ends with "/"
+    pub target_prefix: String,
+    pub manifest_name: String,
+    pub upload_concurrency: usize,
+    /// set to true if the run did not complete and upload every manifest
+    pub failed: Arc<AtomicBool>,
+}
+
+// partition start time (unix secs) -> sorted object key -> props
+type Partitions = BTreeMap<i64, BTreeMap<String, ObjectProps>>;
+
+struct Collector {
+    key_format: KeyFormat,
+    group_by: Granularity,
+    // (first, last) unix secs of the source day
+    day_range: (i64, i64),
+    partitions: Partitions,
+    objects: usize,
+    filtered: usize,
+    no_key_timestamp: usize,
+    out_of_day: usize,
+}
+
+impl Collector {
+    fn new(key_format: KeyFormat, group_by: Granularity, day_range: (i64, i64)) -> Self {
+        Self {
+            key_format: key_format,
+            group_by: group_by,
+            day_range: day_range,
+            partitions: BTreeMap::new(),
+            objects: 0,
+            filtered: 0,
+            no_key_timestamp: 0,
+            out_of_day: 0,
+        }
+    }
+
+    fn insert(&mut self, prefix: &String, name: &String, props: ObjectProps) {
+        // apply --filter if any
+        if props.final_status_check() == MatchResult::Ignore {
+            self.filtered += 1;
+            return;
+        }
+
+        let ts = match self.key_format {
+            KeyFormat::EventTime => props.last_modified() as i64,
+            KeyFormat::DeliveryTime => {
+                logs::parse_key_timestamp(name).unwrap_or_else(|| {
+                    // not a log object key, fall back to LastModified
+                    self.no_key_timestamp += 1;
+                    props.last_modified() as i64
+                })
+            },
+        };
+
+        // logs of the day delivered after the day ends go to its last partition,
+        // so every partition stays under the source day
+        let (first, last) = self.day_range;
+        if ts < first || ts > last {
+            self.out_of_day += 1;
+        }
+        let ts = ts.clamp(first, last);
+
+        let key = ObjectKey::encode(prefix, name).as_str().to_string();
+        let partition = self.partitions.entry(logs::truncate_ts(ts, self.group_by)).or_default();
+        // retried list pages may deliver the same key again
+        if partition.insert(key, props).is_none() {
+            self.objects += 1;
+        }
+    }
+}
+
+impl std::fmt::Display for Collector {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "partition count {}, object count {}, filtered out {}, out of day {}",
+            self.partitions.len(), self.objects, self.filtered, self.out_of_day)
+    }
+}
+
+fn format_line(out: &mut String, bucket: &str, key: &str, props: &ObjectProps, format: ManifestFormat) {
+    out.push_str("s3://");
+    out.push_str(bucket);
+    out.push('/');
+    out.push_str(key);
+    if format == ManifestFormat::Full {
+        let lm = DateTime::from_timestamp(props.last_modified() as i64, 0)
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+            .unwrap_or_default();
+        out.push_str(&format!(",{},{},{}", props.size(), lm, props.etag_string()));
+    }
+    out.push('\n');
+}
+
+async fn upload(opts: &ManifestOptions, partitions: Partitions) -> bool {
+    let opts_source_bucket = Arc::new(opts.source.bucket.clone());
+    let mut set = tokio::task::JoinSet::new();
+    let mut ok = true;
+    let total = partitions.len();
+    let mut uploaded = 0;
+
+    for (ts, objects) in partitions.into_iter() {
+        while set.len() >= opts.upload_concurrency {
+            ok &= join_one(&mut set, &mut uploaded, total).await;
+        }
+
+        let key = format!("{}{}/{}", opts.target_prefix, opts.template.render(ts, &opts.source), opts.manifest_name);
+        let client = opts.target_client.clone();
+        let bucket = opts.target_bucket.clone();
+        let format = opts.manifest_format;
+        let src_bucket = Arc::clone(&opts_source_bucket);
+        set.spawn(async move {
+            let mut body = String::new();
+            for (k, props) in objects.iter() {
+                format_line(&mut body, &src_bucket, k, props, format);
+            }
+            let res = client.put_object()
+                .bucket(&bucket)
+                .key(&key)
+                .content_type("text/plain")
+                .body(body.into_bytes().into())
+                .send()
+                .await;
+            match res {
+                Ok(_) => {
+                    info!("Manifest Task - uploaded s3://{}/{} with {} objects", bucket, key, objects.len());
+                    true
+                },
+                Err(e) => {
+                    error!("Manifest Task - failed to upload s3://{}/{}, err: {:?}", bucket, key, e);
+                    false
+                },
+            }
+        });
+    }
+
+    while !set.is_empty() {
+        ok &= join_one(&mut set, &mut uploaded, total).await;
+    }
+    ok
+}
+
+async fn join_one(set: &mut tokio::task::JoinSet<bool>, uploaded: &mut usize, total: usize) -> bool {
+    match set.join_next().await {
+        Some(Ok(true)) => {
+            *uploaded += 1;
+            if *uploaded % 100 == 0 {
+                info!("Manifest Task - uploaded {}/{} manifests", uploaded, total);
+            }
+            true
+        },
+        Some(Ok(false)) => false,
+        Some(Err(e)) => {
+            error!("Manifest Task - upload task join error {:?}", e);
+            false
+        },
+        None => true,
+    }
+}
+
+pub async fn manifest_task(mut ctx: DataMapContext, opts: ManifestOptions) -> () {
+
+    ctx.start();
+    ctx.g_state.wait_to_start().await;
+
+    info!("Manifest Task - started");
+
+    let mut collector = Collector::new(opts.key_format, opts.group_by, opts.source.day_range());
+    let mut has_more_in_queue;
+    let mut last_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+
+    loop {
+        match ctx.data_map_channel.try_recv() {
+            Ok(hash) => {
+                for (prefix, items) in hash.into_iter() {
+                    for (name, props) in items.into_iter() {
+                        collector.insert(&prefix, &name, props);
+                    }
+                }
+                has_more_in_queue = true;
+            },
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                has_more_in_queue = false;
+            },
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                warn!("Manifest Task - consumer recv channel disconnected");
+                has_more_in_queue = false;
+            },
+        }
+
+        if ctx.is_quit() {
+            // a partial list must not overwrite manifests of a previous complete run
+            error!("Manifest Task - force quit, NO manifest uploaded");
+            opts.failed.store(true, Ordering::SeqCst);
+            ctx.complete();
+            return ();
+        }
+
+        if !ctx.all_list_tasks_is_running() && !has_more_in_queue {
+            break;
+        }
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        if now - last_ts > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
+            info!("Manifest Task - {}", collector);
+            last_ts = now;
+        }
+        if !has_more_in_queue {
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    if ctx.g_state.is_list_failed() {
+        error!("Manifest Task - list task failed, NO manifest uploaded");
+        opts.failed.store(true, Ordering::SeqCst);
+    } else {
+        info!("Manifest Task - final stats {}", collector);
+        if collector.no_key_timestamp > 0 {
+            warn!("Manifest Task - {} objects have no timestamp in key, grouped by LastModified", collector.no_key_timestamp);
+        }
+        info!("Manifest Task - uploading {} manifests to s3://{}/{}",
+            collector.partitions.len(), opts.target_bucket, opts.target_prefix);
+        if !upload(&opts, collector.partitions).await {
+            error!("Manifest Task - some manifests failed to upload");
+            opts.failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    info!("Manifest Task - quit");
+    ctx.complete();
+    ctx.quit();
+    ()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn day_range() -> (i64, i64) {
+        logs::SourceDay::parse("s3://amzn-s3-demo-bucket/p/111122223333/us-east-1/src/2026/07/01/").unwrap().day_range()
+    }
+
+    fn props(size: i64, lm: i64) -> ObjectProps {
+        let obj = aws_sdk_s3::types::Object::builder()
+            .key("k")
+            .size(size)
+            .last_modified(aws_sdk_s3::primitives::DateTime::from_secs(lm))
+            .e_tag("\"d41d8cd98f00b204e9800998ecf8427e\"")
+            .build();
+        let mut p: ObjectProps = (&obj).into();
+        p.set_dir(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+        p
+    }
+
+    #[test]
+    fn test_collector_delivery_time() {
+        let mut c = Collector::new(KeyFormat::DeliveryTime, Granularity::Hour, day_range());
+        let prefix = "p/2026/07/01".to_string();
+        // LastModified is ignored when key has a timestamp
+        c.insert(&prefix, &"2026-07-01-10-12-56-AAAA".to_string(), props(1, 0));
+        c.insert(&prefix, &"2026-07-01-10-59-59-BBBB".to_string(), props(1, 0));
+        c.insert(&prefix, &"2026-07-01-11-00-00-CCCC".to_string(), props(1, 0));
+        // duplicate from a retried page
+        c.insert(&prefix, &"2026-07-01-11-00-00-CCCC".to_string(), props(1, 0));
+        assert_eq!(c.objects, 3);
+        assert_eq!(c.partitions.len(), 2);
+        let first = c.partitions.values().next().unwrap();
+        assert_eq!(first.keys().collect::<Vec<_>>(),
+            vec!["p/2026/07/01/2026-07-01-10-12-56-AAAA", "p/2026/07/01/2026-07-01-10-59-59-BBBB"]);
+    }
+
+    #[test]
+    fn test_collector_event_time() {
+        let prefix = "p/2026/07/01".to_string();
+        let name = |u: &str| format!("2026-07-01-00-00-00-{}", u);
+        let at = |k: &str| logs::parse_key_timestamp(&format!("{}-X", k)).unwrap();
+
+        let mut c = Collector::new(KeyFormat::EventTime, Granularity::Minute, day_range());
+        c.insert(&prefix, &name("A"), props(1, at("2026-07-01-00-30-05")));
+        c.insert(&prefix, &name("B"), props(1, at("2026-07-01-00-31-05")));
+        // delivered after the day ends, goes to the last minute
+        c.insert(&prefix, &name("C"), props(1, at("2026-07-02-03-00-00")));
+        // never expected, goes to the first minute
+        c.insert(&prefix, &name("D"), props(1, at("2026-06-30-23-00-00")));
+        assert_eq!(c.out_of_day, 2);
+        assert_eq!(c.partitions.keys().cloned().collect::<Vec<_>>(), vec![
+            at("2026-07-01-00-00-00"), at("2026-07-01-00-30-00"),
+            at("2026-07-01-00-31-00"), at("2026-07-01-23-59-00"),
+        ]);
+
+        for (g, last) in [(Granularity::Hour, "2026-07-01-23-00-00"), (Granularity::Day, "2026-07-01-00-00-00")] {
+            let mut c = Collector::new(KeyFormat::EventTime, g, day_range());
+            c.insert(&prefix, &name("C"), props(1, at("2026-07-03-12-00-00")));
+            assert_eq!(c.partitions.keys().cloned().collect::<Vec<_>>(), vec![at(last)]);
+        }
+    }
+
+    #[test]
+    fn test_format_line() {
+        let p = props(123, logs::parse_key_timestamp("2026-07-01-10-12-56-X").unwrap());
+        let mut s = String::new();
+        format_line(&mut s, "amzn-s3-demo-bucket", "a/k", &p, ManifestFormat::Full);
+        assert_eq!(s, "s3://amzn-s3-demo-bucket/a/k,123,2026-07-01T10:12:56Z,d41d8cd98f00b204e9800998ecf8427e\n");
+        let mut s = String::new();
+        format_line(&mut s, "amzn-s3-demo-bucket", "a/k", &p, ManifestFormat::UriOnly);
+        assert_eq!(s, "s3://amzn-s3-demo-bucket/a/k\n");
+    }
+}

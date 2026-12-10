@@ -550,7 +550,6 @@ impl GlobalState {
         self.list_failed.store(true, Ordering::SeqCst);
     }
 
-    #[allow(dead_code)]
     pub fn is_list_failed(&self) -> bool {
         self.list_failed.load(Ordering::SeqCst)
     }

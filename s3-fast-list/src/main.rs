@@ -5,12 +5,14 @@ mod tasks_s3;
 mod utils;
 mod stats;
 mod mon;
+mod logs;
+mod manifest;
 use std::io::BufRead;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use clap::{Parser, Subcommand};
 use chrono::{Local, SecondsFormat};
-use log::info;
+use log::{info, error};
 use core::MB;
 use core::RunMode;
 
@@ -102,6 +104,51 @@ enum Commands {
         #[arg(long)]
         target_bucket: String,
     },
+
+    /// fast list one day of date-based partitioned server access logs and upload manifests
+    Logs {
+        /// day prefix of log objects: s3://{bucket}/[{prefix}]{account}/{region}/{source-bucket}/YYYY/MM/DD/
+        #[arg(long)]
+        source: String,
+
+        /// aws region of log bucket (optional, uses AWS SDK defaults if not provided)
+        #[arg(long)]
+        region: Option<String>,
+
+        /// log object key format, event-time keys are grouped by LastModified,
+        /// LastModified out of the source day goes to its first or last partition
+        #[arg(long, value_enum)]
+        key_format: logs::KeyFormat,
+
+        /// time granularity of manifest partitions
+        #[arg(long, value_enum, default_value = "hour")]
+        group_by: logs::Granularity,
+
+        /// time granularity to split the day for parallel list (delivery-time only)
+        #[arg(long, value_enum, default_value = "minute")]
+        split: logs::Granularity,
+
+        /// manifest line content: "uri,size,last_modified,etag" or "uri"
+        #[arg(long, value_enum, default_value = "full")]
+        manifest_format: logs::ManifestFormat,
+
+        /// destination of manifests: s3://{bucket}/[{prefix}]
+        #[arg(long)]
+        target: String,
+
+        /// aws region of target bucket [default: same as --region, or AWS SDK defaults if neither provided]
+        #[arg(long)]
+        target_region: Option<String>,
+
+        /// partition path under target, placeholders: {YYYY} {MM} {DD} {hh} {mm} {source_account_id} {source_region} {source_bucket}
+        /// [default: dt={YYYY}-{MM}-{DD}[/hour={hh}[/minute={mm}]]]
+        #[arg(long, verbatim_doc_comment)]
+        partition_template: Option<String>,
+
+        /// manifest object name in each partition [default: manifest.csv for full, manifest.txt for uri-only]
+        #[arg(long)]
+        manifest_name: Option<String>,
+    },
 }
 
 fn init_logger(log: bool, output_log_file: &Option<String>) {
@@ -133,6 +180,122 @@ fn init_logger(log: bool, output_log_file: &Option<String>) {
     }
 }
 
+fn exit_with_error(msg: &str) -> ! {
+    error!("{}", msg);
+    eprintln!("error: {}", msg);
+    std::process::exit(2);
+}
+
+fn logs_main(cli: Cli) {
+    let Commands::Logs { source, region, key_format, group_by, split, manifest_format,
+            target, target_region, partition_template, manifest_name } = cli.cmd else {
+        unreachable!();
+    };
+
+    let src = logs::SourceDay::parse(&source).unwrap_or_else(|e| exit_with_error(&e));
+    let (target_bucket, mut target_prefix) = logs::parse_s3_uri(&target).unwrap_or_else(|e| exit_with_error(&e));
+    if !target_prefix.is_empty() && !target_prefix.ends_with('/') {
+        target_prefix.push('/');
+    }
+    let tpl_str = partition_template.unwrap_or_else(|| logs::PartitionTemplate::default_for(group_by));
+    let template = logs::PartitionTemplate::new(&tpl_str, group_by).unwrap_or_else(|e| exit_with_error(&e));
+    let manifest_name = manifest_name.unwrap_or_else(|| match manifest_format {
+        logs::ManifestFormat::Full => "manifest.csv".to_string(),
+        logs::ManifestFormat::UriOnly => "manifest.txt".to_string(),
+    });
+    if manifest_name.is_empty() || manifest_name.contains('/') {
+        exit_with_error(&format!("invalid manifest name \"{}\"", manifest_name));
+    }
+
+    let ks_list = logs::build_hints(&src, key_format, split);
+    let ks_hints = data_map::KeySpaceHints::new_from(&ks_list);
+
+    info!("fast list tools v{} starting:", env!("CARGO_PKG_VERSION"));
+    info!("  - mode Logs, threads {}, concurrent tasks {}", cli.threads, cli.concurrency);
+    info!("  - source s3://{}/{}, key format {:?}", src.bucket, src.prefix, key_format);
+    info!("  - group by {:?}, {} ks hints pairs", group_by, ks_hints.len());
+    info!("  - target s3://{}/{}{}/{}", target_bucket, target_prefix, tpl_str.trim_matches('/'), manifest_name);
+    if let Some(filter) = &cli.filter {
+        info!("  - filter \"{}\"", filter);
+    }
+
+    let opt_force_path_style = cli.force_path_style || cli.endpoint.is_some();
+    let failed = Arc::new(AtomicBool::new(false));
+
+    let quit = Arc::new(AtomicBool::new(false));
+    let q = quit.clone();
+    ctrlc::set_handler(move || {
+        q.store(true, Ordering::SeqCst);
+    }).expect("failed to setting ctrl-c signal handler");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(cli.threads)
+        .build()
+        .unwrap();
+
+    let f = failed.clone();
+    rt.block_on(async {
+        // list task, manifest task and mon task
+        let g_state = core::GlobalState::new(quit, 3, 0);
+        let mut set = tokio::task::JoinSet::new();
+        let (data_map_channel, data_map_channel_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let task_ctx = core::S3TaskContext::new(&src.bucket, region.as_deref(), cli.endpoint.as_deref(),
+            opt_force_path_style, cli.no_sign_request, data_map_channel,
+            core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, g_state.clone()
+        );
+        let prefix = src.prefix.clone();
+        let concurrency = cli.concurrency;
+        set.spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                tasks_s3::flat_list_main_task(&task_ctx, &prefix, concurrency, ks_hints).await
+            })
+        });
+
+        // manifests are always uploaded with a signed client
+        let target_region = target_region.or(region);
+        let target_client = core::build_s3_client(target_region.as_deref(), cli.endpoint.as_deref(),
+            opt_force_path_style, false);
+        let opts = manifest::ManifestOptions {
+            source: src,
+            key_format: key_format,
+            group_by: group_by,
+            manifest_format: manifest_format,
+            template: template,
+            target_client: target_client,
+            target_bucket: target_bucket,
+            target_prefix: target_prefix,
+            manifest_name: manifest_name,
+            upload_concurrency: concurrency,
+            failed: f,
+        };
+        let data_map_ctx = core::DataMapContext::new(data_map_channel_rx, g_state.clone(), cli.filter, RunMode::List);
+        set.spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                manifest::manifest_task(data_map_ctx, opts).await
+            })
+        });
+
+        let mon_ctx = core::MonContext::new(g_state.clone());
+        set.spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                mon::mon_task(mon_ctx).await
+            })
+        });
+
+        while let Some(_) = set.join_next().await {
+        }
+        info!("All Tasks quit");
+    });
+
+    rt.shutdown_background();
+
+    if failed.load(Ordering::SeqCst) {
+        std::process::exit(1);
+    }
+}
+
 fn main() {
 
     let cli = Cli::parse();
@@ -140,6 +303,10 @@ fn main() {
     // setup loglevel and log file
     // if output_log_file is set, it implies log=true
     init_logger(cli.log || cli.output_log_file.is_some(), &cli.output_log_file);
+
+    if let Commands::Logs { .. } = &cli.cmd {
+        return logs_main(cli);
+    }
 
     let opt_mode;
     let opt_region;
@@ -172,6 +339,7 @@ fn main() {
             opt_target_bucket = Some(target_bucket);
             g_tasks_count += 2;
         },
+        Commands::Logs { .. } => unreachable!(),
     }
 
     // extract endpoint and path style options
